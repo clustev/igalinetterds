@@ -1,0 +1,231 @@
+--- a/client/SDL/SDL3/sdl_window.hpp
++++ b/client/SDL/SDL3/sdl_window.hpp
+@@ -90,6 +90,8 @@
+ 
+ 	[[nodiscard]] bool drawScaledRects(SDL_Surface* surface, const SDL_FPoint& scale,
+ 	                                   const std::vector<SDL_Rect>& rects = {});
++	[[nodiscard]] bool uploadSurface(SDL_Surface* surface,
++	                                 const std::vector<SDL_Rect>& rects = {});
+ 
+ 	[[nodiscard]] bool fill(Uint8 r = 0x00, Uint8 g = 0x00, Uint8 b = 0x00, Uint8 a = 0xff);
+ 
+@@ -101,7 +103,7 @@
+ 	                      const SDL_Rect& inset = { 0, 0, 0, 0 }, bool fillRevealed = true,
+ 	                      bool dashedBorder = true);
+ 	/** Present the picture, with the overlay over it when one is given and shown. */
+-	void updateSurface(const SdlOverlay* overlay = nullptr);
++	void updateSurface(const SdlOverlay* overlay = nullptr, bool drawCachedSurface = false);
+ 	[[nodiscard]] const char* rendererName() const;
+ 
+ 	/** @brief redirected video `id`, drawn over the session at each present at `dst`
+--- a/client/SDL/SDL3/sdl_window.cpp
++++ b/client/SDL/SDL3/sdl_window.cpp
+@@ -401,6 +401,20 @@
+ 	return true;
+ }
+ 
++bool SdlWindow::uploadSurface(SDL_Surface* surface, const std::vector<SDL_Rect>& rects)
++{
++	if (!surface)
++		return false;
++	if (rects.empty())
++		return upload(surface, { 0, 0, surface->w, surface->h });
++	for (const auto& rect : rects)
++	{
++		if (!upload(surface, rect))
++			return false;
++	}
++	return true;
++}
++
+ bool SdlWindow::fill(Uint8 r, Uint8 g, Uint8 b, Uint8 a)
+ {
+ 	if (_renderer)
+@@ -628,8 +642,6 @@
+ {
+ 	if (!_renderer || !surface)
+ 		return false;
+-
+-	ensureRenderTarget();
+ 
+ 	if (!ensureGdiTexture(surface))
+ 		return false;
+@@ -653,6 +665,9 @@
+ 		return false;
+ 
+ 	/* Render onto persistent render target to accumulate dirty rects */
++	ensureRenderTarget();
++	if (!_renderTarget)
++		return false;
+ 	if (!SDL_SetRenderTarget(_renderer, _renderTarget))
+ 		return false;
+ 
+@@ -668,10 +683,30 @@
+ 	return true;
+ }
+ 
+-void SdlWindow::updateSurface(const SdlOverlay* overlay)
++void SdlWindow::updateSurface(const SdlOverlay* overlay, bool drawCachedSurface)
+ {
+ 	if (!_renderer)
+ 		return;
++	if (drawCachedSurface)
++	{
++		/* Metal's CAMetalLayer drawable changes on every live-resize step. Keep the
++		 * remote framebuffer in its stable streaming texture and scale it directly
++		 * into the current drawable instead of reallocating a window-sized target. */
++		if (!_gdiTexture || !SDL_SetRenderTarget(_renderer, nullptr))
++			return;
++		if (!SDL_SetRenderDrawColor(_renderer, 0x00, 0x00, 0x00, 0xff))
++			return;
++		if (!SDL_RenderClear(_renderer))
++			return;
++		if (!SDL_RenderTexture(_renderer, _gdiTexture, nullptr, nullptr))
++			return;
++		drawVideoOverlays();
++		if (overlay && overlay->visible())
++			drawOverlay(*overlay);
++		if (!SDL_RenderPresent(_renderer))
++			SDL_LogWarn(SDL_LOG_CATEGORY_RENDER, "SDL_RenderPresent (Metal): %s", SDL_GetError());
++		return;
++	}
+ 
+ 	ensureRenderTarget();
+ 
+--- a/client/SDL/SDL3/sdl_context.cpp
++++ b/client/SDL/SDL3/sdl_context.cpp
+@@ -1038,6 +1038,8 @@
+ {
+ 	if (!isConnected())
+ 		return true;
++	const auto renderer = window.rendererName();
++	const bool drawCachedSurface = useLocalScale() && renderer && (SDL_strcmp(renderer, "metal") == 0);
+ 
+ 	auto gdi = context()->gdi;
+ 	WINPR_ASSERT(gdi);
+@@ -1062,7 +1064,8 @@
+ 
+ 		_localScale = { static_cast<float>(size.w) / static_cast<float>(gdi->width),
+ 			            static_cast<float>(size.h) / static_cast<float>(gdi->height) };
+-		if (!window.drawScaledRects(surface, _localScale, rects))
++		if (drawCachedSurface ? !window.uploadSurface(surface, rects)
++		                      : !window.drawScaledRects(surface, _localScale, rects))
+ 			return false;
+ 	}
+ 	else
+@@ -1074,7 +1077,7 @@
+ 			return false;
+ 	}
+ 
+-	window.updateSurface((&window == overlayWindow()) ? &_overlay : nullptr);
++	window.updateSurface((&window == overlayWindow()) ? &_overlay : nullptr, drawCachedSurface);
+ 	return true;
+ }
+ 
+@@ -1432,8 +1435,6 @@
+ 			updateWindowInfo();
+ 			if (isConnected())
+ 			{
+-				if (!window->fill())
+-					return false;
+ 				if (!drawToWindow(*window))
+ 					return false;
+ 				if (!restoreCursor())
+@@ -1443,8 +1444,6 @@
+ 		case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED:
+ 			if (!resizeToScale(window))
+ 				return false;
+-			if (!window->fill())
+-				return false;
+ 			if (!drawToWindow(*window))
+ 				return false;
+ 			if (!restoreCursor())
+--- a/client/SDL/SDL3/sdl_window.cpp
++++ b/client/SDL/SDL3/sdl_window.cpp
+@@ -1013,6 +1013,10 @@
+ 
+ rdpMonitor SdlWindow::query(SDL_DisplayID id, bool forceAsPrimary)
+ {
++#if defined(__APPLE__)
++	/* Avoid a temporary fullscreen window, which the app keeps windowed. */
++	return queryDisplay(id, forceAsPrimary);
++#endif
+ 	if (sdl::utils::isWaylandDriver() || sdl::utils::isX11Driver())
+ 		return queryDisplay(id, forceAsPrimary);
+ 
+--- a/client/SDL/SDL3/sdl_window.cpp
++++ b/client/SDL/SDL3/sdl_window.cpp
+@@ -63,10 +63,14 @@
+ 
+ 	_window = SDL_CreateWindowWithProperties(props);
+ 	SDL_DestroyProperties(props);
++	if (!_window)
++		SDL_LogError(SDL_LOG_CATEGORY_VIDEO, "Session window creation failed (%dx%d): %s", createW, createH, SDL_GetError());
+ 	SDL_SetHint(SDL_HINT_APP_NAME, "");
+ 	std::ignore = SDL_SyncWindow(_window);
+ 
+-	_renderer = SDL_CreateRenderer(_window, nullptr);
++	_renderer = _window ? SDL_CreateRenderer(_window, nullptr) : nullptr;
++	if (!_renderer)
++		SDL_LogError(SDL_LOG_CATEGORY_RENDER, "Session renderer creation failed: %s", SDL_GetError());
+ 
+ 	std::ignore = resizeToScale();
+ 
+@@ -403,8 +407,11 @@
+ 
+ bool SdlWindow::uploadSurface(SDL_Surface* surface, const std::vector<SDL_Rect>& rects)
+ {
+-	if (!surface)
++	if (!surface || !_renderer)
++	{
++		SDL_LogError(SDL_LOG_CATEGORY_RENDER, "Session frame unavailable: surface=%d renderer=%d", surface != nullptr, _renderer != nullptr);
+ 		return false;
++	}
+ 	if (rects.empty())
+ 		return upload(surface, { 0, 0, surface->w, surface->h });
+ 	for (const auto& rect : rects)
+--- a/client/SDL/SDL3/sdl_context.cpp
++++ b/client/SDL/SDL3/sdl_context.cpp
+@@ -560,6 +560,11 @@
+ 
+ 		auto did = WINPR_ASSERTING_INT_CAST(SDL_DisplayID, id);
+ 		auto window = SdlWindow::create(did, title, flags, w, h);
++		if (!window.window() || !window.renderer())
++		{
++			WLog_Print(getWLog(), WLOG_ERROR, "Could not create session window or Metal renderer: %s", SDL_GetError());
++			return false;
++		}
+ 
+ 		if (freerdp_settings_get_bool(settings, FreeRDP_UseMultimon))
+ 		{
+--- a/client/SDL/SDL3/sdl_window.cpp
++++ b/client/SDL/SDL3/sdl_window.cpp
+@@ -20,6 +20,9 @@
+ #include <limits>
+ #include <sstream>
+ #include <cmath>
++#if defined(__APPLE__)
++#include <dlfcn.h>
++#endif
+ 
+ #include "sdl_window.hpp"
+ #include "sdl_utils.hpp"
+@@ -65,6 +68,18 @@
+ 	SDL_DestroyProperties(props);
+ 	if (!_window)
+ 		SDL_LogError(SDL_LOG_CATEGORY_VIDEO, "Session window creation failed (%dx%d): %s", createW, createH, SDL_GetError());
++#if defined(__APPLE__)
++	if (_window)
++	{
++		const float aspect = static_cast<float>(createW) / static_cast<float>(createH > 0 ? createH : 1);
++		if (createW > 0 && createH > 0)
++			std::ignore = SDL_SetWindowAspectRatio(_window, aspect, aspect);
++		using DockIconFunction = void (*)();
++		const auto dockIcon = reinterpret_cast<DockIconFunction>(dlsym(RTLD_DEFAULT, "rds_apply_session_dock_icon"));
++		if (dockIcon)
++			dockIcon();
++	}
++#endif
+ 	SDL_SetHint(SDL_HINT_APP_NAME, "");
+ 	std::ignore = SDL_SyncWindow(_window);
+ 

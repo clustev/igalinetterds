@@ -1,0 +1,37 @@
+diff --git a/client/common/client_cliprdr_file.c b/client/common/client_cliprdr_file.c
+index df1400d..f31a81f 100644
+--- a/client/common/client_cliprdr_file.c
++++ b/client/common/client_cliprdr_file.c
+@@ -1673,19 +1673,27 @@ static BOOL apple_download_file(CliprdrFileContext* file, UINT32 generation, UIN
+ 	WINPR_ASSERT(path);
+ 
+ 	UINT64 size = 0;
+-	if (descriptor->dwFlags & FD_FILESIZE)
++	const BOOL has_size = (descriptor->dwFlags & FD_FILESIZE) != 0;
++	if (has_size)
+ 		size = ((UINT64)descriptor->nFileSizeHigh << 32) | descriptor->nFileSizeLow;
+-	else
++	/* Some clipboard providers set FD_FILESIZE but leave its value at zero while
++	 * still serving the file contents. Confirm a zero before treating the file as empty. */
++	if (!has_size || (size == 0))
+ 	{
+ 		BYTE* data = nullptr;
+ 		UINT32 len = 0;
+ 		const BOOL rc = apple_request_file_contents(file, generation, listIndex, FILECONTENTS_SIZE,
+ 		                                            0, sizeof(UINT64), &data, &len);
+-		if (rc && (len >= sizeof(UINT64)))
+-			memcpy(&size, data, sizeof(size));
+-		free(data);
+ 		if (!rc || (len < sizeof(UINT64)))
++		{
++			free(data);
+ 			return FALSE;
++		}
++		UINT64 remote_size = 0;
++		memcpy(&remote_size, data, sizeof(remote_size));
++		free(data);
++		if (!has_size || (size == 0))
++			size = remote_size;
+ 	}
+ 
+ 	FILE* fp = winpr_fopen(path, "wb");

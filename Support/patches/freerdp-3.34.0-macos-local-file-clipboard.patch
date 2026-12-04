@@ -1,0 +1,238 @@
+--- a/client/common/client_cliprdr_file_apple.h
++++ b/client/common/client_cliprdr_file_apple.h
+@@ -48,6 +48,10 @@
+ 	WINPR_ATTR_NODISCARD
+ 	char* cliprdr_file_apple_get_uri_list(size_t* size);
+ 
++	/** \return TRUE if the general pasteboard currently offers file URLs. This only inspects
++	 *  the advertised types; it does not request data from lazy pasteboard providers. */
++	BOOL cliprdr_file_apple_has_file_urls(void);
++
+ 	/** Put the placeholders \b paths[top_level[]] on the general pasteboard as files. An
+ 	 *  application that pastes them (the Finder) announces its read with file coordination:
+ 	 *  \b download_fkt then fills the placeholder while the reader waits, without blocking
+--- a/client/common/client_cliprdr_file_apple.m
++++ b/client/common/client_cliprdr_file_apple.m
+@@ -31,12 +31,84 @@
+ 
+ static const char s_mime_uri_list[] = "text/uri-list";
+ static const char s_mime_text_utf8[] = "text/plain;charset=utf-8";
++static NSString *const s_type_legacy_filenames = @"NSFilenamesPboardType";
+ 
++/* A Finder pasteboard URL can carry a security scope. Keep successfully opened scopes
++ * alive for the lifetime of the client, because the server asks for file contents after
++ * we have already returned the descriptor list. */
++static NSMutableArray<NSURL *> *s_accessible_file_urls = nil;
++
++static void append_file_url(NSMutableArray<NSURL *> *urls, id value)
++{
++	NSURL *url = nil;
++	if ([value isKindOfClass:[NSURL class]])
++		url = value;
++	else if ([value isKindOfClass:[NSString class]])
++	{
++		NSString *string = value;
++		if ([string hasPrefix:@"file:"])
++			url = [NSURL URLWithString:string];
++		else if ([string hasPrefix:@"/"])
++			url = [NSURL fileURLWithPath:string];
++	}
++	if (![url isFileURL])
++		return;
++	NSURL *pathURL = [url filePathURL] ?: url;
++	for (NSURL *existing in urls)
++	{
++		if ([existing.path isEqualToString:pathURL.path])
++			return;
++	}
++	[urls addObject:url];
++}
++
+ static NSArray<NSURL *> *get_file_urls(void)
+ {
+ 	NSPasteboard *pasteboard = [NSPasteboard generalPasteboard];
+ 	NSDictionary *options = @{NSPasteboardURLReadingFileURLsOnlyKey: @YES};
+-	return [pasteboard readObjectsForClasses:@[[NSURL class]] options:options];
++	NSMutableArray<NSURL *> *urls = [NSMutableArray array];
++	for (id object in [pasteboard readObjectsForClasses:@[[NSURL class]] options:options])
++		append_file_url(urls, object);
++
++	/* Some Finder and third-party pasteboard providers expose legacy filename lists or
++	 * file-URL strings instead of NSURL objects. Accept those forms too. */
++	for (NSString *type in pasteboard.types)
++	{
++		id value = [pasteboard propertyListForType:type];
++		if ([type isEqualToString:s_type_legacy_filenames] && [value isKindOfClass:[NSArray class]])
++		{
++			for (id path in value)
++				append_file_url(urls, path);
++		}
++		else if ([type isEqualToString:NSPasteboardTypeFileURL] ||
++		         [type hasSuffix:@"file-url"])
++		{
++			if ([value isKindOfClass:[NSArray class]])
++			{
++				for (id item in value)
++					append_file_url(urls, item);
++			}
++			else
++				append_file_url(urls, value);
++		}
++	}
++	return urls;
++}
++
++BOOL cliprdr_file_apple_has_file_urls(void)
++{
++	@autoreleasepool
++	{
++		/* Do not read file URLs here. Some applications provide them lazily, so merely
++		 * checking whether a file copy is available must not trigger the provider. */
++		for (NSString *type in [NSPasteboard generalPasteboard].types)
++		{
++			if ([type isEqualToString:NSPasteboardTypeFileURL] ||
++			    [type isEqualToString:s_type_legacy_filenames] || [type hasSuffix:@"file-url"])
++				return YES;
++		}
++		return NO;
++	}
+ }
+ 
+ char *cliprdr_file_apple_get_uri_list(size_t *size)
+@@ -47,10 +119,29 @@
+ 
+ 		for (NSURL *url in get_file_urls())
+ 		{
++			if (![url startAccessingSecurityScopedResource])
++			{
++				/* Non-scoped URLs are normal for a non-sandboxed build. */
++			}
++			else
++			{
++				if (!s_accessible_file_urls)
++					s_accessible_file_urls = [NSMutableArray array];
++				if (![s_accessible_file_urls containsObject:url])
++					[s_accessible_file_urls addObject:url];
++				else
++					[url stopAccessingSecurityScopedResource];
++			}
+ 			/* Finder puts file reference URLs (file:///.file/id=...) on the pasteboard */
+ 			NSURL *path_url = [url filePathURL];
+ 			if (!path_url)
+ 				continue;
++			/* WinPR derives the remote basename from the URI. Finder may append a slash
++			 * to directory URLs, which would otherwise produce an empty descriptor name. */
++			NSString *path = path_url.path;
++			while (path.length > 1 && [path hasSuffix:@"/"])
++				path = [path substringToIndex:path.length - 1];
++			path_url = [NSURL fileURLWithPath:path];
+ 			[list appendFormat:@"%@\r\n", [path_url absoluteString]];
+ 		}
+ 
+--- a/include/freerdp/client/client_cliprdr_file.h
++++ b/include/freerdp/client/client_cliprdr_file.h
+@@ -168,6 +168,10 @@
+ 	FREERDP_API char* cliprdr_file_context_get_local_uri_list(CliprdrFileContext* file,
+ 	                                                          size_t* size);
+ 
++	/** \return TRUE if the local pasteboard currently offers files. On macOS this checks the
++	 *  native pasteboard type directly in case SDL did not include it in its MIME list. */
++	FREERDP_API BOOL cliprdr_file_context_has_local_files(CliprdrFileContext* file);
++
+ #ifdef __cplusplus
+ }
+ #endif
+--- a/client/common/client_cliprdr_file.c
++++ b/client/common/client_cliprdr_file.c
+@@ -3342,3 +3342,14 @@
+ 	return nullptr;
+ #endif
+ }
++
++BOOL cliprdr_file_context_has_local_files(CliprdrFileContext* file)
++{
++	WINPR_ASSERT(file);
++#if defined(WITH_CLIPRDR_FILE_APPLE)
++	return cliprdr_file_apple_has_file_urls();
++#else
++	WINPR_UNUSED(file);
++	return FALSE;
++#endif
++}
+--- a/client/SDL/SDL3/sdl_clip.cpp
++++ b/client/SDL/SDL3/sdl_clip.cpp
+@@ -471,6 +471,16 @@
+ 		}
+ 	}
+ 
++	/* Some SDL/Cocoa combinations announce no MIME type for Finder's public.file-url.
++	 * Check the native pasteboard as well, then the existing FileGroupDescriptorW and
++	 * FILECONTENTS path can transfer the file to the server. */
++	if (!filePushed && cliprdr_file_context_has_local_files(_file))
++	{
++		clientFormatNames.emplace_back(s_type_FileGroupDescriptorW);
++		filePushed = true;
++		WLog_Print(_log, WLOG_INFO, "macOS pasteboard offers files; enabling local file clipboard");
++	}
++
+ 	std::sort(clientFormatNames.begin(), clientFormatNames.end());
+ 	clientFormatNames.erase(std::unique(clientFormatNames.begin(), clientFormatNames.end()),
+ 	                        clientFormatNames.end());
+@@ -892,9 +902,14 @@
+ 		case CF_OEMTEXT:
+ 		case CF_UNICODETEXT:
+ 		{
+-			const char* mime = firstOffered(offered, s_mime_text());
+-			if (mime)
+-				candidates.push_back({ mime, Store::Lookup });
++			/* Cocoa may advertise a text MIME as available even though GetClipboardData
++			 * cannot read that exact type. Try every advertised text representation; the
++			 * first one may be a conformance-only match and return NULL. */
++			for (const auto& mime : s_mime_text())
++			{
++				if (hasMime(offered, mime))
++					candidates.push_back({ mime, Store::Lookup });
++			}
+ 		}
+ 		break;
+ 
+@@ -915,7 +930,10 @@
+ 
+ 		default:
+ 			if (formatId == fileFormatId)
+-				candidates.push_back({ s_mime_uri_list, Store::Lookup });
++				/* The native macOS fallback can announce FileGroupDescriptorW even when
++				 * SDL did not register text/uri-list. Register the source format before
++				 * WinPR synthesizes the Windows descriptor list. */
++				candidates.push_back({ s_mime_uri_list, Store::Register });
+ 			else if (formatId == htmlFormatId)
+ 			{
+ 				/* In case HTML format was requested but we only have images in local clipboard */
+--- a/winpr/libwinpr/clipboard/synthetic_file.c
++++ b/winpr/libwinpr/clipboard/synthetic_file.c
+@@ -74,19 +74,19 @@
+ static struct synthetic_file* make_synthetic_file(const WCHAR* local_name, const WCHAR* remote_name)
+ {
+ 	struct synthetic_file* file = nullptr;
+-	WIN32_FIND_DATAW fd = WINPR_C_ARRAY_INIT;
+-	HANDLE hFind = nullptr;
++	WIN32_FILE_ATTRIBUTE_DATA fd = WINPR_C_ARRAY_INIT;
+ 
+ 	WINPR_ASSERT(local_name);
+ 	WINPR_ASSERT(remote_name);
+ 
+-	hFind = FindFirstFileW(local_name, &fd);
+-	if (INVALID_HANDLE_VALUE == hFind)
++	/* This is a known local path from a URI list, not a wildcard search pattern.
++	 * FindFirstFileW on macOS's POSIX filesystem backend can miss a valid Finder path
++	 * (and fail with ERROR_NO_MORE_FILES), preventing descriptor creation. */
++	if (!GetFileAttributesExW(local_name, GetFileExInfoStandard, &fd))
+ 	{
+-		WLog_ERR(TAG, "FindFirstFile failed (%" PRIu32 ")", GetLastError());
++		WLog_ERR(TAG, "GetFileAttributesEx failed (%" PRIu32 ")", GetLastError());
+ 		return nullptr;
+ 	}
+-	FindClose(hFind);
+ 
+ 	file = calloc(1, sizeof(*file));
+ 	if (!file)
