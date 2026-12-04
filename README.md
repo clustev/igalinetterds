@@ -16,7 +16,7 @@
 
 ## Установка
 
-Нужны Mac с Apple Silicon и macOS 14 или новее. Скачайте `iGalinette RDS.dmg` из [последнего релиза](https://github.com/clustev/igalinetterds/releases/latest), откройте образ и перетащите приложение в «Программы».
+Нужны Mac с Apple Silicon и macOS 14 или новее. Скачайте `iGalinette.RDS.dmg` из [последнего релиза](https://github.com/clustev/igalinetterds/releases/latest), откройте образ и перетащите приложение в «Программы».
 
 Сборка подписана локальной подписью и не нотариализована Apple. macOS может показать предупреждение Gatekeeper; при первом запуске откройте приложение через контекстное меню Finder и следуйте системным инструкциям. Альтернативный архив ZIP содержит то же приложение.
 
